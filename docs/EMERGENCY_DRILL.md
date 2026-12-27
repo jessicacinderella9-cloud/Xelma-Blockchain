@@ -20,10 +20,37 @@ The protocol supports three distinct operational runtime states:
 | **Market Operations** | `create_round` | ✅ Allowed | ✅ Allowed | ❌ Blocked (`ContractPaused`) |
 | | `cancel_round` | ✅ Allowed | ✅ Allowed | ❌ Blocked (`ContractPaused`) |
 | | `resolve_round` | ✅ Allowed | ✅ Allowed (Settlement allowed) | ❌ Blocked (`ContractPaused`) |
+| | `void_round` | ✅ Allowed | ✅ Allowed (Settlement allowed) | ❌ Blocked (`ContractPaused`) |
+| | `finalize_round` | ✅ Allowed | ✅ Allowed (Settlement allowed) | ❌ Blocked (`ContractPaused`) |
 | **Admin & Governance** | `withdraw_protocol_fee` | ✅ Allowed | ✅ Allowed | ❌ Blocked (`ContractPaused`) |
 | | Config updates (`set_windows`, etc.) | ✅ Allowed | ✅ Allowed | ❌ Blocked (`ContractPaused`) |
 | | Emergency mode transitions | ✅ Allowed | ✅ Allowed | ✅ Allowed (`unpause_contract`) |
 | **Queries & Diagnostics** | Read-only state queries | ✅ Allowed | ✅ Allowed | ✅ Allowed |
+
+### 1.1 Settlement Policy Matrix (`void_round` / `finalize_round`)
+
+`void_round` and `finalize_round` are permissionless entrypoints gated by
+`PolicyAction::Settlement` (same class as `resolve_round` / `cancel_round`).
+They act on a previously staged `PendingOutcome` (a resolved round inside its
+dispute window). The expected behaviour is encoded in
+`contracts/src/tests/policy_gate.rs`:
+
+| Action | Normal (Mode 0) | ClaimsOnly (Mode 1) | FullyPaused (Mode 2) |
+|---|---|---|---|
+| `void_round(round_id)` (inside dispute window) | ✅ `Ok(())` | ✅ `Ok(())` | ❌ `Err(ContractPaused)` |
+| `finalize_round(round_id)` (at/after deadline) | ✅ `Ok(())` | ✅ `Ok(())` | ❌ `Err(ContractPaused)` |
+
+Key properties proven by the matrix tests:
+
+- An incident-mode `ClaimsOnly` transition does **not** strand a staged round:
+  anyone can still void it (refund all stakes) or finalize it (payout winners)
+  without admin intervention.
+- `FullyPaused` blocks both calls with `ContractPaused` **before** any state
+  mutation, so the staged `PendingOutcome` remains intact. After `unpause_contract`
+  the same call succeeds normally.
+- The tests live in `contracts/src/tests/policy_gate.rs`:
+  `test_void_round_policy_matrix_all_modes` and
+  `test_finalize_round_policy_matrix_all_modes`.
 
 ---
 
@@ -97,12 +124,37 @@ The protocol's incident behavior is validated deterministically in `contracts/sr
    - **No-funds-stuck invariant**: refunds equal the total staked and balances reconcile exactly after claims.
    - Recovery to `Normal` restores round creation and trading.
 
+6. **`drill_chaos_migration::*`** (Issue #565, `contracts/src/tests/drill_chaos_migration.rs`):
+   Table-driven chaos drill that starts from a contract with a **pending
+   migration** (schema v2) and a live round, then runs every combination of:
+
+   | Entry sequence (while the round is live)                              | Exit                                                        |
+   |-----------------------------------------------------------------------|-------------------------------------------------------------|
+   | `pause → dry-run → claims-only` (canonical)                           | resolve in `ClaimsOnly`                                     |
+   | `dry-run → pause → dry-run → claims-only`                             | resume to `Normal`, then resolve                            |
+   | `claims-only → dry-run → pause → dry-run → claims-only`               | cancel in `ClaimsOnly` (generic reason)                     |
+   | `pause → pause → claims-only → pause → dry-run`                       | cancel in `ClaimsOnly` for oracle outage (insurance payout) |
+   |                                                                       | resume to `Normal`, then cancel                             |
+
+   After **every** step it asserts value conservation across balances, pending
+   winnings, the active round pot, the fee treasury and the insurance fund.
+   Refused dry-runs must leave every amount, the schema and the mode
+   untouched. After the exit, the drill proves **no funds are stuck**: every
+   holder claims to zero pending, the deferred dry-run passes without mutating
+   state, the real `migrate_schema_v2_to_v3` completes, and a fresh round can be
+   created and traded.
+
+   `drill_cancel_with_insurance_eligible_reason_does_not_trap` is a regression
+   guard: insurance storage keys were built in a foreign `Env`, so
+   `cancel_round(1..=3)` trapped and an active round could not be cancelled.
+
 ### Executing the Emergency Drill
 
-Run the drill suite using cargo test:
+Run the drill suite using cargo test (the filter also matches
+`tests::drill_chaos_migration`, so CI's "emergency drill" step runs both):
 
 ```bash
-cargo test --lib tests::drill
+cargo test --package xelma-contract --lib tests::drill -- --nocapture
 ```
 
 To run all tests in the workspace:
